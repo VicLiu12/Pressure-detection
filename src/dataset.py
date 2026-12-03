@@ -8,6 +8,9 @@ import matplotlib.pyplot as plt
 import numpy as np
 from sklearn.model_selection import train_test_split
 
+IMAGENET_MEAN = (0.485, 0.456, 0.406)
+IMAGENET_STD = (0.229, 0.224, 0.225)
+
 
 class PressureUlcerDataset(Dataset):
     def __init__(self, image_paths, labels, transform=None):
@@ -29,14 +32,14 @@ class PressureUlcerDataset(Dataset):
         #影像正規化
         if self.transform:
             augmented = self.transform(image=image)
-            image = augmented['image'].float() / 255.0
+            image = augmented['image'].float()
         
         return image, label
     
-def get_clinical_transform(is_train = True):
+def get_clinical_transform(is_train = True, img_size = 224):
     if is_train:
         return A.Compose([
-            A.Resize(224, 224),
+            A.Resize(img_size, img_size),
             
             #資料擴增
             A.HorizontalFlip(p = 0.5),
@@ -46,15 +49,18 @@ def get_clinical_transform(is_train = True):
             #隨機亮度對比 、隨機色相/飽和度/透明度
             A.RandomBrightnessContrast(p = 0.5), 
             A.HueSaturationValue(hue_shift_limit = 10, sat_shift_limit = 20, val_shift_limit = 10, p = 0.5),
+            
+            A.Normalize(mean = IMAGENET_MEAN, std = IMAGENET_STD),
             ToTensorV2()
         ])
     else:
         return A.Compose([
-            A.Resize(224, 224),
+            A.Resize(img_size, img_size),
+            A.Normalize(mean = IMAGENET_MEAN, std = IMAGENET_STD),
             ToTensorV2()
         ])
         
-def build_dataloaders(image_dir, batch_size, val_split = 0.2, seed = 42):
+def build_dataloaders(image_dir, batch_size, val_split = 0.2, seed = 42, img_size = 224):
     all_paths = []
     all_labels = []
     classes = sorted(os.listdir(image_dir))
@@ -85,8 +91,16 @@ def build_dataloaders(image_dir, batch_size, val_split = 0.2, seed = 42):
     #透過 np.bincount 計算每個類別的樣本數，然後取倒數作為該類別的權重
     sampler = WeightedRandomSampler(weights=sample_weights, num_samples=len(sample_weights), replacement=True)
     
-    train_dataset = PressureUlcerDataset(train_paths, train_labels, transform = get_clinical_transform(is_train=True))
-    val_dataset = PressureUlcerDataset(val_paths, val_labels, transform=get_clinical_transform(is_train=False))
+    train_dataset = PressureUlcerDataset(
+        train_paths,
+        train_labels, 
+        transform = get_clinical_transform(is_train=True, img_size=img_size)
+    )
+    val_dataset = PressureUlcerDataset(
+        val_paths,
+        val_labels,
+        transform=get_clinical_transform(is_train=False, img_size=img_size)
+    )
     
     train_loader = DataLoader(train_dataset, batch_size = batch_size, sampler = sampler)
     val_loader = DataLoader(val_dataset, batch_size = batch_size, shuffle = False)
