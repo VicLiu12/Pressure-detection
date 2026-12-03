@@ -2,7 +2,6 @@ import yaml
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torchvision import models
 from pathlib import Path
 import torchvision.ops as ops
 import timm
@@ -13,57 +12,7 @@ def load_config(config_name = "config.yaml"):
     
     with open(config_path, "r", encoding="utf-8") as file:
         return yaml.safe_load(file)
-
-
-# CoordAtt 非線性激活函數
-class h_swish(nn.Module):
-    def forward(self, x):
-        return x * F.relu6(x + 3.0, inplace=True) / 6.0
-    
-
-class CoordAttMeanMax(nn.Module):
-    def __init__(self, inp, reduction = 32):
-        super(CoordAttMeanMax, self).__init__()
-        mip = max(8, inp // reduction)
-        
-        self.pool_h_avg = nn.AdaptiveAvgPool2d((None, 1))
-        self.pool_h_max = nn.AdaptiveMaxPool2d((None, 1))
-        self.pool_w_avg = nn.AdaptiveAvgPool2d((1, None))
-        self.pool_w_max = nn.AdaptiveMaxPool2d((1, None))
-        
-        self.conv1 = nn.Conv2d(inp, mip, kernel_size=1, stride=1, padding=0)
-        self.bn1 = nn.BatchNorm2d(mip)
-        self.act = h_swish()
-        
-        self.conv_h = nn.Conv2d(mip, inp, kernel_size=1, stride=1, padding=0)
-        self.conv_w = nn.Conv2d(mip, inp, kernel_size=1, stride=1, padding=0)
-    
-        
-    def forward(self, x):
-        identity = x
-        n, c, h, w = x.size()
-        
-        x_h_avg = self.pool_h_avg(x)
-        x_h_max = self.pool_h_max(x)
-        x_h = x_h_avg + x_h_max
-        
-        x_w_avg = self.pool_w_avg(x)
-        x_w_max = self.pool_w_max(x)
-        x_w = x_w_avg + x_w_max
-        
-        y = torch.cat([x_h, x_w.transpose(2, 3)], dim = 2)
-        y = self.conv1(y)
-        y = self.bn1(y)
-        y = self.act(y)
-        
-        x_h, x_w = torch.split(y, [h, w], dim=2)
-        x_w = x_w.transpose(2, 3)
-        
-        a_h = torch.sigmoid(self.conv_h(x_h))
-        a_w = torch.sigmoid(self.conv_w(x_w))
-        
-        return identity * a_h * a_w
-    
+  
 
 class DeformableConvBlock(nn.Module):
     def __init__(self, in_channels, out_channels, kernel_size = 3, padding = 1, stride = 1):
@@ -94,17 +43,18 @@ class DeformableConvBlock(nn.Module):
         self.act = nn.ReLU(inplace = True)
         
     def forward(self, x):
-        #預設偏移量
-        out = self.offset_conv(x)
-        o1, o2, mask = torch.chunk(out, 3, dim = 1)
-        offset = torch.cat((o1, o2), dim = 1)
-        mask = torch.sigmoid(mask)
-        
-        #變形卷積
-        x = self.deform_conv(x, offset, mask)
-        x = self.bn(x)
-        x = self.act(x)
-        return x
+        #強制在 FP32 下執行，避免開啟 bfloat16 混合精度時 DeformConv2d 不支援而報錯
+        with torch.amp.autocast(device_type=x.device.type, enabled = False):
+            x_fp32 = x.float()
+            out = self.offset_conv(x_fp32)
+            o1, o2, mask = torch.chunk(out, 3, dim = 1)
+            offset = torch.cat((o1, o2), dim = 1)
+            mask = torch.sigmoid(mask)
+            
+            x_out = self.deform_conv(x_fp32, offset, mask)
+            x_out = self.bn(x_out)
+            x_out = self.act(x_out)
+        return x_out
                     
        
        
@@ -116,23 +66,18 @@ class DetectModel(nn.Module):
         num_classes = config['system']['num_classes']
         pretrained = config['model']['pretrained']
         
-        self.feature_map = {}
-        
-        if model_name == "convnextv2_tiny" :
-            self.backbone = timm.create_model('convnextv2_tiny', pretrained = pretrained, features_only = True)
-            
-            self.coordatt4 = CoordAttMeanMax(768)
-            self.coordatt3 = CoordAttMeanMax(384)
-            self.coordatt2 = CoordAttMeanMax(192)
-            self.coordatt1 = CoordAttMeanMax(96)
-            
+        if model_name.startswith("convnextv2"):
+            self.backbone = timm.create_model(model_name, pretrained = pretrained, features_only = True)
+            # convnextv2_tiny 為 [96, 192, 384, 768]
+            channels = self.backbone.feature_info.channels()
+
             #FPN 轉換
-            self.fpn_latlayer4 = nn.Conv2d(768, 256, kernel_size=1)
-            self.fpn_latlayer3 = nn.Conv2d(384, 256, kernel_size=1)
-            self.fpn_latlayer2 = nn.Conv2d(192, 256, kernel_size=1)
-            self.fpn_latlayer1 = nn.Conv2d(96, 256, kernel_size=1)
+            self.fpn_latlayer4 = nn.Conv2d(channels[3], 256, kernel_size=1)
+            self.fpn_latlayer3 = nn.Conv2d(channels[2], 256, kernel_size=1)
+            self.fpn_latlayer2 = nn.Conv2d(channels[1], 256, kernel_size=1)
+            self.fpn_latlayer1 = nn.Conv2d(channels[0], 256, kernel_size=1)
             
-            
+            #可變形卷積
             self.fpn_dcn4 = DeformableConvBlock(256, 256)
             self.fpn_dcn3 = DeformableConvBlock(256, 256)
             self.fpn_dcn2 = DeformableConvBlock(256, 256)
@@ -159,12 +104,7 @@ class DetectModel(nn.Module):
   
     def forward(self, x):      
         features = self.backbone(x)
-        f1, f2, f3, f4 = features[0], features[1], features[2], features[3]
-        
-        c4 = f4
-        c3 = f3
-        c2 = f2
-        c1 = f1
+        c1, c2, c3, c4 = features[0], features[1], features[2], features[3]
         
         p4 = self.fpn_latlayer4(c4)
         p4 = self.fpn_dcn4(p4)
@@ -192,7 +132,6 @@ class DetectModel(nn.Module):
         pool_p3 = self.global_pool(p3).flatten(1)
         pool_p2 = self.global_pool(p2).flatten(1)
         pool_p1 = self.global_pool(p1).flatten(1)
-
         
         holographic_vector = torch.cat([pool_p4, pool_p3, pool_p2, pool_p1], dim = 1)
         
