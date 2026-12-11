@@ -74,19 +74,19 @@ class OrdinalSupConLoss(nn.Module):
         logits = sim_matrix - sim_matrix_max.detach()
         
         #同類別的樣本位置設為 1
-        labels = labels.view(-1, 1)
-        mask = torch.eq(labels, labels.T).float().to(device)
+        labels_col = labels.view(-1, 1)
+        mask = torch.eq(labels_col, labels_col.T).float().to(device)
         
         logits_mask = torch.scatter(
             torch.ones_like(mask),
             1,
-            torch.arange(batch_size).view(-1, 1).to(device),
+            torch.arange(batch_size, device = device).view(-1, 1),
             0
         )
         mask = mask * logits_mask
         
         #計畫Batch內的階層距離，距離越遠則給予越大的排斥利
-        sample_levels = self.ordinal_levels[labels.squeeze()]
+        sample_levels = self.ordinal_levels[labels.view(-1)]
         level_diff = torch.abs(sample_levels.view(-1, 1) - sample_levels.view(1, -1))
         distance_weight = torch.ones_like(level_diff) + (1.0 - mask) * level_diff
         
@@ -104,54 +104,65 @@ class OrdinalSupConLoss(nn.Module):
 
 
 class UnimodalRegressionLoss(nn.Module):
-    def __init__(self):
+    def __init__(self, only_stages_1_to_4 = False):
         super(UnimodalRegressionLoss, self).__init__()
+        self.only_stages_1_to_4 = only_stages_1_to_4
 
     def forward(self, logits, targets):
         probs = F.softmax(logits, dim = 1)
-        batch_size, num_classes = probs.shape
         device = probs.device
 
-        #計算相鄰類別的差植
+        if self.only_stages_1_to_4:
+            #僅對Stage 1~Stage 4進行單峰分布
+            valid_mask = (targets >= 2) & (targets <= 5)
+            if not valid_mask.any():
+                return logits.sum() * 0.0
+
+            probs = probs[valid_mask][:, 2:6]
+            targets = targets[valid_mask] - 2
+
+        batch_size, num_classes = probs.shape
+
+        #計算相鄰類別機率的插植
         diff = probs[:, 1:] - probs[:, :-1]
 
         idx = torch.arange(num_classes, device = device).unsqueeze(0).expand(batch_size, -1)
-        true_class = targets.unsqueeze(1)
+        true_class = targets.unsqueeze()
 
-        #真實類別左側 : 機率遞增
+        #左側->機率遞增 
         left_mask = (idx[:, 1:] <= true_class).float()
         left_penalty = F.relu(-diff) * left_mask
 
-        #真實類別右側 : 機率遞減
+        #右側->機率遞檢
         right_mask = (idx[:, :-1] >= true_class).float()
-        right_penalty = F.relu(diff) * right_mask
-
+        right_penalty = F.relu(-diff) * right_mask
 
         loss = (left_penalty + right_penalty).sum(dim=1).mean()
         return loss
+    
 
         
 class JoinLoss(nn.Module):
-    def __init__(self, alpha = 0, gamma = 2.0, l2_reg = 0.1, lambda_con = 1.0, temperature = 0.07, lambda_uni = 3.0):
+    def __init__(self, alpha = 1.0, gamma = 2.0, l2_reg = 0.1, lambda_con = 1.0, temperature = 0.07, lambda_uni = 3.0, only_stages_1_to_4 = False):
         super(JoinLoss, self).__init__()
-        self.cls_closs_fn = Cost_Focal_Loss(alpha = alpha, gamma=gamma, l2_reg = l2_reg)
+        self.cls_loss_fn = Cost_Focal_Loss(alpha = alpha, gamma=gamma, l2_reg = l2_reg)
         self.con_loss_fn = OrdinalSupConLoss(temperature=temperature)
-        self.uni_loss_fn = UnimodalRegressionLoss()
+        self.uni_loss_fn = UnimodalRegressionLoss(only_stages_1_to_4 = only_stages_1_to_4)
 
         self.lambda_con = lambda_con
         self.lambda_uni = lambda_uni
         
     def forward(self, classification_result, projected_feature, targets):
-        #計算分類誤判損失
-        cls_loss = self.cls_closs_fn(classification_result, targets)
-        
-        #計算序數對比損失
-        con_loss = self.con_loss_fn(projected_feature, targets)
+        with torch.amp.autocast(device_type = classification_result.device.type, enabled = False):
+            projected_feature = projected_feature.float()
 
-        #單峰正規化
-        uni_loss = self.uni_loss_fn(classification_result, targets)
-        
-        total_loss = cls_loss + (self.lambda_con * con_loss) + (self.lambda_uni * uni_loss)
+            cls_loss = self.cls_loss_fn(classification_result, targets)
+
+            con_loss = self.con_loss_fn(projected_feature, targets)
+
+            uni_loss = self.uni_loss_fn(classification_result, targets)
+
+            total_loss = cls_loss + (self.lambda_con * con_loss) + (self.lambda_uni * uni_loss)
         
         return total_loss, cls_loss, con_loss, uni_loss
 
@@ -167,15 +178,13 @@ if __name__ == "__main__":
         
     mock_class_out = torch.randn(batch_size, num_classes,requires_grad = True).to(device)
     mock_proj_out = F.normalize(torch.randn(batch_size, latent_dim, requires_grad = True), p = 2, dim=1).to(device)
-    mock_targets = torch.randint(0, num_classes, (batch_size,)).to(device)
+    mock_targets = torch.tensor([0, 1, 2, 3, 4, 5, 6, 3], device = device)
         
     criterion = JoinLoss(lambda_con = 0.5).to(device)
     
-    total_loss, cls_loss, con_loss, uni_loss = criterion(mock_class_out, mock_proj_out, mock_targets)
-    
-    print(f"Total loss : {total_loss.item():.4f}")
-    print(f"-Cls loss : {cls_loss.item():.4f}")
-    print(f"-Con loss : {con_loss.item():.4f}")
-    print(f"-Uni loss : {uni_loss.item():.4f}")
+    for mode in [False, True]:
+        criterion = JoinLoss(alpha=1.0, lambda_con=1.0, lambda_uni=3.0, only_stages_1_to_4=mode).to(device)
+        total_loss, cls_loss, con_loss, uni_loss = criterion(mock_class_out, mock_proj_out, mock_targets)
+        print(f"[only_stages_1_to_4={mode}] Total: {total_loss.item():.4f} | Cls: {cls_loss.item():.4f} | Con: {con_loss.item():.4f} | Uni: {uni_loss.item():.4f}")
         
 
