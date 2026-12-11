@@ -127,7 +127,7 @@ class UnimodalRegressionLoss(nn.Module):
         diff = probs[:, 1:] - probs[:, :-1]
 
         idx = torch.arange(num_classes, device = device).unsqueeze(0).expand(batch_size, -1)
-        true_class = targets.unsqueeze()
+        true_class = targets.unsqueeze(1)
 
         #左側->機率遞增 
         left_mask = (idx[:, 1:] <= true_class).float()
@@ -135,7 +135,7 @@ class UnimodalRegressionLoss(nn.Module):
 
         #右側->機率遞檢
         right_mask = (idx[:, :-1] >= true_class).float()
-        right_penalty = F.relu(-diff) * right_mask
+        right_penalty = F.relu(diff) * right_mask
 
         loss = (left_penalty + right_penalty).sum(dim=1).mean()
         return loss
@@ -154,6 +154,7 @@ class JoinLoss(nn.Module):
         
     def forward(self, classification_result, projected_feature, targets):
         with torch.amp.autocast(device_type = classification_result.device.type, enabled = False):
+            classification_result = classification_result.float()
             projected_feature = projected_feature.float()
 
             cls_loss = self.cls_loss_fn(classification_result, targets)
@@ -178,9 +179,7 @@ if __name__ == "__main__":
         
     mock_class_out = torch.randn(batch_size, num_classes,requires_grad = True).to(device)
     mock_proj_out = F.normalize(torch.randn(batch_size, latent_dim, requires_grad = True), p = 2, dim=1).to(device)
-    mock_targets = torch.tensor([0, 1, 2, 3, 4, 5, 6, 3], device = device)
-        
-    criterion = JoinLoss(lambda_con = 0.5).to(device)
+    mock_targets = torch.tensor([0, 1, 2, 3, 4, 5, 6, 3], device = device) 
     
     for mode in [False, True]:
         criterion = JoinLoss(alpha=1.0, lambda_con=1.0, lambda_uni=3.0, only_stages_1_to_4=mode).to(device)
