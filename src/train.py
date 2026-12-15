@@ -12,9 +12,10 @@ from torch.optim.lr_scheduler import CosineAnnealingLR, LinearLR, SequentialLR
 import seaborn as sns
 from sklearn.metrics import confusion_matrix, classification_report
 import random
+from timm.utils import ModelEmaV2
 
 from model import DetectModel, load_config
-from dataset import build_dataloaders
+from dataset import build_dataloaders, IMAGENET_MEAN, IMAGENET_STD
 from loss import JoinLoss
 from visualize import Grad_CAM
 from v_tsne import tsne_image
@@ -64,11 +65,15 @@ class SAM(torch.optim.Optimizer):
         return norm
 
 
-def save_image(model,image_tansor, epoch, save_dir):
+def save_image(model,image_tensor, epoch, save_dir):
     cam_main = Grad_CAM(model)
     
-    img_np = image_tansor[0].cpu().permute(1, 2, 0).detach().numpy()
-    img_np = (img_np - img_np.min()) / (img_np.max() - img_np.min() + 1e-5)
+    mean = np.array(IMAGENET_MEAN, dtype=np.float.32)
+    std = np.array(IMAGENET_STD, dtype=np.float.32)
+    img_np = image_tensor[0].cpu().permute(1, 2, 0).detach().numpy()
+    img_np = img_np * std + mean
+    img_np = np.clip(img_np, 0.0, 1.0)
+    h, w = img_np.shape[:2]
     
     fig, axes = plt.subplots(1, 5, figsize = (20, 4))
     axes[0].imshow(img_np)
@@ -79,7 +84,7 @@ def save_image(model,image_tansor, epoch, save_dir):
     titles = ['P4 (Macro)', 'P3 (Mid)', 'P2 (Edge)', 'P1 (Micro)']
     
     for i, (key, title) in enumerate(zip(keys, titles)):
-        cam = cam_main.generate_cam(image_tansor, target_layer=key)
+        cam = cam_main.generate_cam(image_tensor, target_layer=key)
         cam_resized = cv2.resize(cam, (224, 224), interpolation=cv2.INTER_CUBIC)
         
         axes[i+1].imshow(img_np, alpha = 0.6)
@@ -92,11 +97,31 @@ def save_image(model,image_tansor, epoch, save_dir):
     plt.savefig(save_dir / f"epoch_{epoch:03d}.png")
     plt.close(fig)
     
-def evaluate_model(model, val_loader, device, class_names, base_dir):
+    
+
+def validate_one_epoch(eval_model, val_loader, device, use_bf16, desc = "Val"):
+    eval_model.eval()
+    val_correct = 0
+    val_total = 0
+    
+    with torch.no_grad():
+        val_bar = tqdm(val_loader, total=len(val_loader), desc=desc, leave=False)
+        for images, labels in val_bar:
+            images, labels = images.to(device), labels.to(device)
+            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                outputs, _, _ = eval_model(images)
+            _, predicted = torch.max(outputs.data, 1)
+            val_total += labels.size(0)
+            val_correct += (predicted == labels).sum().item()
+    
+    return 100.0 * val_correct / val_total
+
+    
+def evaluate_model(model, val_loader, device, class_names, base_dir, weights_name="base_model.pth", cm_name="confusion)matrix.png", use_bf16=False):
     print("\n")
     print("\n")
     
-    weights_path = base_dir / "weights" / "best_model.pth"
+    weights_path = base_dir / "weights" / weights_name
     
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"{device}")
@@ -112,10 +137,11 @@ def evaluate_model(model, val_loader, device, class_names, base_dir):
     all_labels = []
     
     with torch.no_grad():
-        val_bar = tqdm(val_loader, desc = "Val_Progress")
+        val_bar = tqdm(val_loader, desc = "Eval [weights_name]")
         for images, labels in val_bar:
             images, labels = images.to(device), labels.to(device)
-            outputs, _, _ = model(images)
+            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                outputs, _, _ = model(images)
             _, predicted = torch.max(outputs.data, 1)
                 
             all_preds.extend(predicted.cpu().numpy())
@@ -167,15 +193,21 @@ def train_model():
     data_path = base_dir / config['system']['data_dir']
     
     accumulation_steps = config['train'].get('accumulation_steps', 1)
+    img_size = config['train'].get('img_size', 224)
+    only_stages_1_to_4 = config['train'].get('only_stage_1_to_4', False)
     
     #偵測使否有cuda可以使用
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    bf16 = (device.type == 'cuda') and torch.cuda.is_bf16_supported()
+    print(f"Device : {device} | AMP bfloat16 : {bf16}")
+    print(f"Img Size : {img_size} | Unimodal Only Stage I-IV : {only_stages_1_to_4}")
     
     train_loader, val_loader, class_names = build_dataloaders(
         image_dir=str(data_path),
         batch_size=config['train']['batch_size'],
         val_split=0.2,
         seed = seed
+        img_size=img_size
     )
     
     track_images, _ = next(iter(val_loader))
@@ -186,11 +218,14 @@ def train_model():
     
     model = DetectModel(config).to(device)
     
+    ema_decay = config['train'].get('ema_dsecay', 0.995)
+    model_ema = ModelEmaV2(model, decay=ema_decay, device=device)
+    
     #Focal Loss 損失函數 & 優化器
-    criterion = JoinLoss(alpha = 1.0, gamma = 2.0, lambda_con = 1.0, lambda_uni = 3.0).to(device)
+    criterion = JoinLoss(alpha = 1.0, gamma = 2.0, lambda_con = 1.0, lambda_uni = 3.0, only_stages_1_to_4=only_stages_1_to_4).to(device)
     
     epochs = config['train']['epochs']
-    print(f"Accumulation_steps : {accumulation_steps}")
+    print(f"Accumulation_steps : {accumulation_steps} | EMA decay : {ema_decay}")
     
     base_lr = config['train']['learning_rate']
 
@@ -248,12 +283,14 @@ def train_model():
     scheduler = SequentialLR(optimizer.base_optimizer, schedulers=[scheduler1, scheduler2], milestones=[warmup_epochs]) #warmup排程
     
     best_val_acc = 0.0
+    best_ema_acc = 0.0
     
     history_train_loss = []
     history_val_acc = []
     history_cls_loss = []
     history_con_loss = []
     history_uni_loss = []
+    history_ema_val_acc = []
     
     for epoch in range(1, epochs + 1):
         
